@@ -196,5 +196,28 @@ class RealLogPhrasingTests(unittest.TestCase):
         self.assertEqual(brain.analyze(state("Your role: VILLAGER"), msgs)[3] < 0, True)
 
 
+
+class EmptyAnswerTests(unittest.TestCase):
+    def test_retries_without_thinking_when_empty(self):
+        from werewolf_agent.policy import LlmPolicy
+        calls = []
+        class L:
+            def chat(self, system, user, think=False, **k):
+                calls.append(think)
+                return "" if think else '{"action_id": "4"}'
+        os.environ["LLM_THINK_ACTIONS"] = "1"
+        try:
+            d = LlmPolicy(L(), log=lambda *a: None).decide(state("Your role: VILLAGER"), [])
+        finally:
+            os.environ.pop("LLM_THINK_ACTIONS")
+        self.assertEqual(target(d), 4)
+        self.assertEqual(calls, [True, False])
+
+    def test_thinking_off_by_default(self):
+        from werewolf_agent.policy import _think_actions
+        os.environ.pop("LLM_THINK_ACTIONS", None)
+        self.assertFalse(_think_actions())
+
+
 if __name__ == "__main__":
     unittest.main()

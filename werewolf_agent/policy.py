@@ -22,7 +22,8 @@ Be brief and decisive."""
 
 
 def _think_actions():
-    return os.environ.get("LLM_THINK_ACTIONS", "1") != "0"
+    # Off by default: reasoning models (e.g. qwen3.8) often spend >3000 tokens thinking and return no answer.
+    return os.environ.get("LLM_THINK_ACTIONS", "0") == "1"
 
 
 def _day_key(s):
@@ -66,6 +67,20 @@ class LlmPolicy(HeuristicPolicy):
         self.action_timeout, self.speech_timeout = action_timeout, speech_timeout
         self.pledges = {}   # (session, day) -> seat announced as today's vote
 
+    def _complete(self, user, pattern):
+        """Ask for a short structured answer. If thinking is on and the answer is empty/unparseable
+        (thinking ate the token budget), retry once without thinking."""
+        think = _think_actions()
+        for attempt in (0, 1):
+            text = self.llm.chat(SYSTEM, user, timeout=self.action_timeout, max_tokens=200, temperature=0.4, think=think)
+            if re.search(pattern, text):
+                return text
+            if not think:
+                return text
+            self.log("llm answer empty/invalid with thinking; retrying without thinking")
+            think = False
+        return text
+
     # ---- speech -------------------------------------------------
     def _speak(self, s, msgs, task, fallback):
         try:
@@ -101,8 +116,7 @@ class LlmPolicy(HeuristicPolicy):
                     f"eliminate today.\nOptions (seat: name):\n{options}\nMy rule-based default is {seat}.\n"
                     'Reply with ONLY JSON: {"seat": <number>, "reason": "<under 25 words>"}')
             try:
-                text = self.llm.chat(SYSTEM, user, timeout=self.action_timeout, max_tokens=200,
-                                     temperature=0.4, think=_think_actions())
+                text = self._complete(user, r'"seat"\s*:\s*"?\d+')
                 m = re.search(r'"seat"\s*:\s*"?(\d+)"?', text)
                 if m and int(m.group(1)) in cands:
                     seat = int(m.group(1))
@@ -158,8 +172,7 @@ class LlmPolicy(HeuristicPolicy):
                 f"My rule-based default is action_id {base['input']['action_id'] if base else 'none'}.\n"
                 'Reply with ONLY JSON: {"action_id": "<id>", "reason": "<under 25 words>"}')
         try:
-            text = self.llm.chat(SYSTEM, user, timeout=self.action_timeout, max_tokens=200,
-                                 temperature=0.4, think=_think_actions())
+            text = self._complete(user, r'"action_id"\s*:\s*"?\d+')
             m = re.search(r'"action_id"\s*:\s*"?(\d+)"?', text)
             if m:
                 for a in cands:
