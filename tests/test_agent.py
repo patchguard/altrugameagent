@@ -1,4 +1,8 @@
+import os
+import tempfile
 import unittest
+
+os.environ.setdefault("WEREWOLF_LOG_DIR", tempfile.mkdtemp(prefix="ww_test_logs_"))
 from werewolf_agent import brain
 from werewolf_agent.game import play_werewolf
 
@@ -126,6 +130,70 @@ class LlmPolicyTests(unittest.TestCase):
     def test_llm_speech_capped(self):
         out = self.P("word " * 200).opener(state("Your role: VILLAGER"), [])
         self.assertLessEqual(len(out.split()), 50)
+
+
+
+class PledgeTests(unittest.TestCase):
+    def test_wolf_speech_and_vote_never_ally_and_consistent(self):
+        from werewolf_agent.policy import LlmPolicy
+        replies = iter(['{"seat": 3}',                       # pledge tries the ally -> rejected
+                        "I vote Player3, they are lying",     # speech
+                        '{"action_id": "3"}'])
+        class L:
+            def chat(self, *a, **k): return next(replies, "")
+        p = LlmPolicy(L(), log=lambda *a: None)
+        obs = "Your role: WOLF\nYour fellow wolves: Player3"
+        s = state(obs, me=1)
+        seat = p._pledge(s, [])
+        self.assertNotIn(seat, (1, 3))
+        self.assertIn(f"Player{seat}", p.final_word(s, []))
+        self.assertEqual(target(p.decide(s, [])), seat)
+
+
+
+class MultiSeatTests(unittest.TestCase):
+    def test_pledges_are_per_seat(self):
+        from werewolf_agent.policy import LlmPolicy
+        class L:
+            def __init__(self): self.r = iter(['{"seat": 4}', '{"seat": 5}'])
+            def chat(self, *a, **k): return next(self.r, "")
+        p = LlmPolicy(L(), log=lambda *a: None)
+        a = p._pledge(state("Your role: VILLAGER", me=1), [])
+        b = p._pledge(state("Your role: VILLAGER", me=2), [])
+        self.assertEqual((a, b), (4, 5))
+
+    def test_wolf_reason_not_public(self):
+        from werewolf_agent.game import _public_reason
+        d = {"reason": "llm: avoids boosting Player4 against us"}
+        self.assertNotIn("us", _public_reason(state("Your role: WOLF\nYour fellow wolves: Player3"), d).split())
+        self.assertEqual(_public_reason(state("Your role: VILLAGER"), d), d["reason"])
+
+
+
+class RealLogPhrasingTests(unittest.TestCase):
+    """Phrases taken from a real platform game."""
+
+    def test_reference_agent_claim_phrases(self):
+        msgs = [{"sender": 3, "content": "I investigated Player0 and they are a villager."},
+                {"sender": 3, "content": "I saw Player1 and Player2 are villagers."},
+                {"sender": 4, "content": "I'm not sure yet, but I think we should watch Player3."}]
+        self.assertEqual(brain.parse_claims(msgs, 5), {3: {0: "villager", 1: "villager", 2: "villager"}})
+
+    def test_wolf_result_and_non_claims(self):
+        self.assertEqual(brain.parse_claims([{"sender": 2, "content": "I checked Player4, he is a wolf"}], 0),
+                         {2: {4: "wolf"}})
+        self.assertEqual(brain.parse_claims([{"sender": 2, "content": "Player4 is a wolf, I feel it"}], 0), {})
+
+    def test_full_names_in_vote_history(self):
+        players = [{"position": 0, "name": "Reference Easy (Player0, AWS)", "agent_id": "a"}]
+        self.assertEqual(brain.seat_of("Reference Easy (Player3, AWS)", players), 3)
+        self.assertEqual(brain.seat_of("Reference Easy (Player0, AWS)", players), 0)
+
+    def test_lone_claimant_not_voted_by_villager(self):
+        msgs = [{"sender": 3, "content": "I investigated Player0 and they are a villager."}]
+        d = brain.decide(state("Your role: VILLAGER"), msgs)
+        self.assertNotEqual(target(d), 3)
+        self.assertEqual(brain.analyze(state("Your role: VILLAGER"), msgs)[3] < 0, True)
 
 
 if __name__ == "__main__":

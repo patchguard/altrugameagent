@@ -2,10 +2,32 @@
 import json
 import os
 import re
+import threading
 import urllib.request
 
 # Extra tokens granted when a reasoning model is allowed to think (thinking counts against max_tokens).
-THINK_BUDGET = int(os.environ.get("LLM_THINK_BUDGET", "3000"))
+# Seats of one process share one local model: cap in-flight requests so queueing doesn't eat request timeouts.
+# Default 1 = one slot (check `total_slots` in GET /props of llama-server; raise it together with `-np N`).
+_SLOTS = threading.BoundedSemaphore(int(os.environ.get("LLM_CONCURRENCY", "1")))
+THINK_BUDGET = int(os.environ.get("LLM_THINK_BUDGET", "1500"))
+
+
+class LlmBusy(Exception):
+    pass
+
+
+class _Slot:
+    """Wait for a free model slot (max timeout/2 s), so queueing doesn't count against the request timeout."""
+
+    def __init__(self, timeout):
+        self.wait = max(1.0, timeout / 2)
+
+    def __enter__(self):
+        if not _SLOTS.acquire(timeout=self.wait):
+            raise LlmBusy(f"model busy, no free slot within {self.wait:.0f}s")
+
+    def __exit__(self, *a):
+        _SLOTS.release()
 
 
 class OpenAIClient:
@@ -22,7 +44,7 @@ class OpenAIClient:
         req = urllib.request.Request(
             self.base_url + "/chat/completions", data=json.dumps(body).encode(), method="POST",
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _Slot(timeout), urllib.request.urlopen(req, timeout=timeout) as r:
             text = json.loads(r.read())["choices"][0]["message"]["content"] or ""
         return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
 
@@ -83,7 +105,7 @@ class AnthropicClient:
         if not think:
             body["thinking"] = {"type": "disabled"}  # servers that don't think ignore this
         req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _Slot(timeout), urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read())
         text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
         return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()

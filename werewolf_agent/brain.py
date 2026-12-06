@@ -51,7 +51,8 @@ def seat_of(x, players):
     for p in players or []:
         if x in (p.get("name"), p.get("agent_id")):
             return p["position"]
-    return None
+    m = re.search(r"\(Player\s*(\d+)", x)       # "Reference Easy (Player0, AWS)"
+    return int(m.group(1)) if m else None
 
 
 def alive_seats(s):
@@ -66,16 +67,42 @@ def alive_seats(s):
     return [p["position"] for p in players if p["position"] not in dead]
 
 
+_LIST = r"Player\s*\d+(?:\s*(?:,|and|&)\s*Player\s*\d+)*"
+# "Player1 and Player2 are villagers", "Player3 is a wolf", "Player3 = wolf", "Player3: villager"
+RESULT_LIST = re.compile(rf"({_LIST})\s*(?:is|are|=|:)\s*(?:a\s+|both\s+)?(werewolf|wolf|villager)s?\b", re.I)
+# "I investigated Player0 and they are a villager" / "I checked Player4, he is a wolf"
+RESULT_AFTER_VERB = re.compile(
+    r"\b(?:investigated|checked|inspected|scanned)\s+Player\s*(\d+)\b[^.!?\n]{0,40}?"
+    r"\b(?:is|are|=|:|was)\s*(?:a\s+)?(werewolf|wolf|villager)s?\b", re.I)
+# Statements that imply the speaker is the seer even without saying so.
+CLAIM_VERB = re.compile(r"\bI\s+(?:investigated|checked|inspected|scanned)\b", re.I)
+SAW_CLAIM = re.compile(rf"\bI\s+saw\s+{_LIST}\s+(?:is|are)\b", re.I)
+
+
+def extract_results(text):
+    """{seat: 'wolf'|'villager'} for seer-style statements in one message."""
+    out = {}
+    for lst, kind in RESULT_LIST.findall(text):
+        for seat in SEAT.findall(lst):
+            out[int(seat)] = "wolf" if kind.lower().endswith("wolf") else "villager"
+    for seat, kind in RESULT_AFTER_VERB.findall(text):
+        out[int(seat)] = "wolf" if kind.lower().endswith("wolf") else "villager"
+    return out
+
+
+def is_seer_claim(text):
+    return bool(SEER_CLAIM.search(text) or CLAIM_VERB.search(text) or SAW_CLAIM.search(text))
+
+
 def parse_claims(msgs, me):
+    """{claimer_seat: {seat: result}} for players claiming to be the seer (explicitly or by reporting checks)."""
     claims = {}
     for m in msgs:
         sender, text = m.get("sender"), m.get("content", "") or ""
         if not isinstance(sender, int) or sender == me:
             continue
-        if SEER_CLAIM.search(text):
-            res = claims.setdefault(sender, {})
-            for seat, k in RESULT.findall(text):
-                res[int(seat)] = "wolf" if k.lower().endswith("wolf") else "villager"
+        if is_seer_claim(text):
+            claims.setdefault(sender, {}).update(extract_results(text))
     return claims
 
 
