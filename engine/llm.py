@@ -1,8 +1,17 @@
-"""Policies: HeuristicPolicy (rules only) and LlmPolicy (LLM, rules as guard rails/fallback)."""
+"""LLM engine  (--policy llm)
+
+An LLM writes the speech and picks the action. Rules stay in charge of the guard rails: the model only sees
+legal, sensible candidates (never a wolf ally, never a re-check, never a lone unrefuted seer claim), its answer
+must name one of them, and any timeout / empty / invalid answer falls back to the rules.
+
+(werewolf_agent/llm.py is the HTTP client this engine talks through; this file is the decision logic.)
+"""
 import json
 import os
 import re
-from . import brain
+
+from werewolf_agent import brain
+from werewolf_agent.engine_base import BasePolicy, day_key
 
 SYSTEM = """You are playing Werewolf (social deduction) as one seat. Seats are numbered from 0 and written PlayerN.
 The ONLY roles are wolf, seer and villager (no bodyguard, doctor, witch, hunter or any other role; never mention
@@ -26,9 +35,7 @@ def _think_actions():
     return os.environ.get("LLM_THINK_ACTIONS", "0") == "1"
 
 
-def _day_key(s):
-    # per seat: several seats of one session may run in the same process
-    return (s.get("session_id"), s.get("your_position"), (s.get("game_state") or {}).get("day"))
+_day_key = day_key
 
 
 def _claims_text(s, msgs):
@@ -50,18 +57,7 @@ def _context(s, msgs, scores):
             f"{ {f'Player{k}': round(v, 1) for k, v in scores.items()} }\n")
 
 
-class HeuristicPolicy:
-    def decide(self, s, msgs):
-        return brain.decide(s, msgs)
-
-    def opener(self, s, msgs):
-        return brain.opener(s, msgs)
-
-    def final_word(self, s, msgs):
-        return brain.final_word(s, msgs)
-
-
-class LlmPolicy(HeuristicPolicy):
+class LlmPolicy(BasePolicy):
     def __init__(self, client, log=print, action_timeout=45, speech_timeout=40):
         self.llm, self.log = client, log
         self.action_timeout, self.speech_timeout = action_timeout, speech_timeout
@@ -98,9 +94,9 @@ class LlmPolicy(HeuristicPolicy):
                            "ask for claims, or (if you are the seer and it helps) claim.",
                            lambda: brain.opener(s, msgs))
 
-    def _allowed_vote_seats(self, s):
+    def _allowed_vote_seats(self, s, msgs=()):
         me, info = s.get("your_position"), brain.parse_observation(s.get("observation"))
-        bad = {me} | (set(info["wolves"]) if info["role"] == "wolf" else set())
+        bad = {me, brain.protected_seer(s, msgs)} | (set(info["wolves"]) if info["role"] == "wolf" else set())
         return [p for p in brain.alive_seats(s) if p not in bad]
 
     def _pledge(self, s, msgs):
@@ -108,7 +104,7 @@ class LlmPolicy(HeuristicPolicy):
         key = _day_key(s)
         if key in self.pledges:
             return self.pledges[key]
-        cands = self._allowed_vote_seats(s)
+        cands = self._allowed_vote_seats(s, msgs)
         seat = brain.vote_target(s, msgs)
         if len(cands) > 1:
             options = "\n".join(f"{p}: Player{p}" for p in cands)
@@ -128,6 +124,12 @@ class LlmPolicy(HeuristicPolicy):
             seat = cands[0] if cands else None
         self.pledges[key] = seat
         return seat
+
+    def vote_target(self, s, msgs):
+        return self._pledge(s, msgs)
+
+    def commit(self, s, seat):
+        self.pledges[_day_key(s)] = seat
 
     def final_word(self, s, msgs):
         seat = self._pledge(s, msgs)
@@ -159,6 +161,8 @@ class LlmPolicy(HeuristicPolicy):
                 continue
             if a["seat"] == me:
                 continue
+            if a["kind"] == "vote to eliminate" and a["seat"] == brain.protected_seer(s, msgs):
+                continue          # never vote a lone, unrefuted seer claim
             cands.append(a)
         if not cands:
             return base
@@ -183,3 +187,7 @@ class LlmPolicy(HeuristicPolicy):
         except Exception as e:
             self.log("llm action failed, using rules:", repr(e))
         return base
+
+
+def create(ctx, **kw):
+    return LlmPolicy(ctx.llm_client(), log=ctx.log, **kw)

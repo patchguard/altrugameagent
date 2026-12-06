@@ -166,6 +166,29 @@ def analyze(s, msgs):
     return score
 
 
+def protected_seer(s, msgs):
+    """Seat of a lone, unrefuted seer claimant that a villager/seer must not vote for (else None).
+
+    Wolves are exempt (they know better); so is the real seer (it knows the claimant is lying).
+    """
+    info = parse_observation(s.get("observation"))
+    if info["role"] in ("wolf", "seer"):
+        return None
+    me, players = s.get("your_position"), s.get("players") or []
+    claims = parse_claims(msgs, me)
+    if len(claims) != 1:
+        return None
+    c = next(iter(claims))
+    revealed = dict(info["revealed"])
+    for d in (s.get("game_state") or {}).get("dead", []):
+        seat = seat_of(d.get("player"), players)
+        if seat is not None and d.get("role"):
+            revealed[seat] = str(d["role"]).lower()
+    if c in revealed or info["checks"].get(c) == "wolf" or c not in alive_seats(s):
+        return None
+    return c
+
+
 def legal(s):
     la = s.get("legal_actions") or {}
     acts = la.get("actions", []) if isinstance(la, dict) else la

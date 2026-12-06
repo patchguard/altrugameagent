@@ -110,7 +110,8 @@ class FakeLlm:
 
 class LlmPolicyTests(unittest.TestCase):
     def setUp(self):
-        from werewolf_agent.policy import LlmPolicy
+        from werewolf_agent.engine_base import load_engine_module
+        LlmPolicy = load_engine_module("llm").LlmPolicy
         self.P = lambda r: LlmPolicy(FakeLlm(r), log=lambda *a: None)
 
     def test_llm_choice_used_when_valid(self):
@@ -135,7 +136,8 @@ class LlmPolicyTests(unittest.TestCase):
 
 class PledgeTests(unittest.TestCase):
     def test_wolf_speech_and_vote_never_ally_and_consistent(self):
-        from werewolf_agent.policy import LlmPolicy
+        from werewolf_agent.engine_base import load_engine_module
+        LlmPolicy = load_engine_module("llm").LlmPolicy
         replies = iter(['{"seat": 3}',                       # pledge tries the ally -> rejected
                         "I vote Player3, they are lying",     # speech
                         '{"action_id": "3"}'])
@@ -153,7 +155,8 @@ class PledgeTests(unittest.TestCase):
 
 class MultiSeatTests(unittest.TestCase):
     def test_pledges_are_per_seat(self):
-        from werewolf_agent.policy import LlmPolicy
+        from werewolf_agent.engine_base import load_engine_module
+        LlmPolicy = load_engine_module("llm").LlmPolicy
         class L:
             def __init__(self): self.r = iter(['{"seat": 4}', '{"seat": 5}'])
             def chat(self, *a, **k): return next(self.r, "")
@@ -199,7 +202,8 @@ class RealLogPhrasingTests(unittest.TestCase):
 
 class EmptyAnswerTests(unittest.TestCase):
     def test_retries_without_thinking_when_empty(self):
-        from werewolf_agent.policy import LlmPolicy
+        from werewolf_agent.engine_base import load_engine_module
+        LlmPolicy = load_engine_module("llm").LlmPolicy
         calls = []
         class L:
             def chat(self, system, user, think=False, **k):
@@ -214,9 +218,243 @@ class EmptyAnswerTests(unittest.TestCase):
         self.assertEqual(calls, [True, False])
 
     def test_thinking_off_by_default(self):
-        from werewolf_agent.policy import _think_actions
+        from werewolf_agent.engine_base import load_engine_module
+        _think_actions = load_engine_module("llm")._think_actions
         os.environ.pop("LLM_THINK_ACTIONS", None)
         self.assertFalse(_think_actions())
+
+
+
+class EngineTests(unittest.TestCase):
+    """Pluggable engines: rules / fallback / ensemble / guarded / split / by_role / custom."""
+
+    def _pol(self, seat, role_obs="Your role: VILLAGER"):
+        """A stub policy that always votes for `seat` (action_id str(seat))."""
+        outer = self
+        class P:
+            def __init__(self): self.committed = []
+            def decide(self, s, msgs):
+                for a in brain.legal(s):
+                    if a["seat"] == seat:
+                        return {"input": a["input"], "reason": f"stub{seat}"}
+            def opener(self, s, msgs): return f"opener{seat}"
+            def final_word(self, s, msgs): return f"I vote Player{seat}"
+            def vote_target(self, s, msgs): return seat
+            def commit(self, s, t): self.committed.append(t)
+        return P()
+
+    def test_build_presets_and_json(self):
+        from werewolf_agent.engine_base import build, Ctx, HeuristicPolicy, list_engines
+        self.assertIsInstance(build("rules", Ctx()), HeuristicPolicy)
+        spec = '{"type": "split", "decide": "rules", "speech": "rules"}'
+        self.assertEqual(type(build(spec, Ctx())).__name__, "Split")
+        self.assertTrue({"rules", "llm", "hybrid"} <= set(list_engines()))
+        with self.assertRaises(ValueError):
+            build({"type": "nope"}, Ctx())
+
+    def test_fallback_on_exception_and_none(self):
+        from werewolf_agent.combinators import Fallback
+        class Boom:
+            def decide(self, s, m): raise RuntimeError("x")
+            def opener(self, s, m): return ""
+            def final_word(self, s, m): raise RuntimeError("x")
+            def vote_target(self, s, m): raise RuntimeError("x")
+            def commit(self, s, t): pass
+        f = Fallback(Boom(), self._pol(4), log=lambda *a: None)
+        s = state("Your role: VILLAGER")
+        self.assertEqual(target(f.decide(s, [])), 4)
+        self.assertEqual(f.opener(s, []), "opener4")
+        self.assertEqual(f.final_word(s, []), "I vote Player4")
+        self.assertEqual(f.vote_target(s, []), 4)
+
+    def test_ensemble_weighted_vote_and_commit(self):
+        from werewolf_agent.combinators import Ensemble
+        a, b, c = self._pol(2), self._pol(2), self._pol(5)
+        e = Ensemble([a, b, c], weights=[1, 1, 1.5], log=lambda *x: None)
+        s = state("Your role: VILLAGER")
+        self.assertEqual(target(e.decide(s, [])), 2)           # 2.0 beats 1.5
+        self.assertEqual(c.committed, [2])                      # dissenter told the team target
+        self.assertEqual(e.final_word(s, []), "I vote Player2")
+        e2 = Ensemble([self._pol(2), self._pol(5)], weights=[1, 2], log=lambda *x: None)
+        self.assertEqual(target(e2.decide(state("Your role: VILLAGER"), [])), 5)
+
+    def test_ensemble_night_action_majority(self):
+        from werewolf_agent.combinators import Ensemble
+        e = Ensemble([self._pol(3), self._pol(3), self._pol(4)], log=lambda *x: None)
+        s = state("Your role: WOLF\nYour fellow wolves: Player0", kinds=("Kill",))
+        self.assertEqual(target(e.decide(s, [])), 3)
+
+    def test_guarded_rejects_ally_and_illegal(self):
+        from werewolf_agent.combinators import Guarded
+        obs = "Your role: WOLF\nYour fellow wolves: Player2"
+        g = Guarded(self._pol(2), log=lambda *a: None)          # inner wants to vote its ally
+        self.assertNotEqual(target(g.decide(state(obs), [])), 2)
+        class Illegal(self._pol(2).__class__):
+            def decide(self, s, m): return {"input": {"action_id": "99"}, "reason": "bad"}
+        g2 = Guarded(Illegal(), log=lambda *a: None)
+        self.assertIn(target(g2.decide(state("Your role: VILLAGER"), [])), range(7))
+        long = self._pol(3); long.opener = lambda s, m: "w " * 120
+        self.assertLessEqual(len(Guarded(long).opener(state("Your role: VILLAGER"), []).split()), 50)
+
+    def test_split_and_by_role(self):
+        from werewolf_agent.combinators import Split, ByRole
+        sp = Split(self._pol(2), self._pol(5))
+        s = state("Your role: VILLAGER")
+        self.assertEqual(target(sp.decide(s, [])), 2)
+        self.assertEqual(sp.opener(s, []), "opener5")
+        br = ByRole({"wolf": self._pol(1), "seer": self._pol(2)}, self._pol(3))
+        self.assertEqual(target(br.decide(state("Your role: SEER"), [])), 2)
+        self.assertEqual(target(br.decide(state("Your role: VILLAGER", me=0), [])), 3)
+
+    def test_hybrid_preset_builds_and_plays_with_dead_llm(self):
+        from werewolf_agent.engine_base import build, Ctx
+        class DeadClient:
+            def chat(self, *a, **k): raise RuntimeError("model down")
+        ctx = Ctx(log=lambda *a: None); ctx._llm = DeadClient()
+        h = build("hybrid", ctx)
+        s = state("Your role: SEER\nYour investigations: Player3 is wolf")
+        self.assertEqual(target(h.decide(s, [])), 3)            # rules carry the game when the LLM is down
+        self.assertTrue(h.opener(s, []))
+        self.assertIn("Player3", h.final_word(s, []))
+
+
+
+class ProtectedSeerTests(unittest.TestCase):
+    CLAIM = [{"sender": 3, "content": "I investigated Player0 and they are a villager."}]
+
+    def test_protected_for_villager_not_for_wolf_or_seer(self):
+        self.assertEqual(brain.protected_seer(state("Your role: VILLAGER"), self.CLAIM), 3)
+        self.assertIsNone(brain.protected_seer(state("Your role: WOLF\nYour fellow wolves: Player2"), self.CLAIM))
+        self.assertIsNone(brain.protected_seer(state("Your role: SEER"), self.CLAIM))
+
+    def test_not_protected_when_contested_or_known_wolf(self):
+        two = self.CLAIM + [{"sender": 4, "content": "I am the seer. Player1 is a villager"}]
+        self.assertIsNone(brain.protected_seer(state("Your role: VILLAGER"), two))
+        self.assertIsNone(brain.protected_seer(state("Your role: SEER\nYour investigations: Player3 is wolf"), self.CLAIM))
+
+    def test_llm_cannot_vote_the_lone_seer_claimant(self):
+        from werewolf_agent.engine_base import load_engine_module
+        LlmPolicy = load_engine_module("llm").LlmPolicy
+        class L:
+            def chat(self, *a, **k): return '{"action_id": "3", "seat": 3, "reason": "herd"}'
+        p = LlmPolicy(L(), log=lambda *a: None)
+        s = state("Your role: VILLAGER")
+        self.assertNotEqual(p._pledge(s, self.CLAIM), 3)
+        self.assertNotEqual(target(p.decide(s, self.CLAIM)), 3)
+
+    def test_guarded_overrides_custom_policy_and_speech_matches_vote(self):
+        from werewolf_agent.combinators import Guarded
+        class Herd:
+            def decide(self, s, m): return next({"input": a["input"], "reason": "herd"} for a in brain.legal(s) if a["seat"] == 3)
+            def opener(self, s, m): return "hi"
+            def final_word(self, s, m): return "I vote Player3"
+            def vote_target(self, s, m): return 3
+            def commit(self, s, t): self.t = t
+        h = Herd(); g = Guarded(h, log=lambda *a: None)
+        s = state("Your role: VILLAGER")
+        d = g.decide(s, self.CLAIM)
+        self.assertNotEqual(target(d), 3)
+        self.assertEqual(h.t, target(d))            # inner was told the guarded target
+
+
+
+class EngineFileContractTests(unittest.TestCase):
+    """--policy path/to/engine.py : the file must satisfy the whole policy contract."""
+
+    def _write(self, name, src):
+        d = tempfile.mkdtemp(prefix="ww_engine_")
+        path = os.path.join(d, name)
+        open(path, "w", encoding="utf-8").write(src)
+        return path
+
+    def _build(self, path, **cfg):
+        from werewolf_agent.engine_base import build, Ctx
+        return build({"type": path, **cfg}, Ctx(log=lambda *a: None))
+
+    GOOD_CLASS = '''
+from werewolf_agent import brain
+from werewolf_agent.engine_base import BasePolicy
+class Policy(BasePolicy):
+    def opener(self, s, msgs): return "hello table"
+'''
+
+    def test_builtin_engines_are_files_in_engine_dir(self):
+        from werewolf_agent.engine_base import ENGINE_DIR, build, Ctx
+        for n in ("rules", "llm", "hybrid"):
+            self.assertTrue((ENGINE_DIR / f"{n}.py").is_file())
+        ctx = Ctx(log=lambda *a: None)
+        class Dead:
+            def chat(self, *a, **k): raise RuntimeError("down")
+        ctx._llm = Dead()
+        for n in ("rules", "llm", "hybrid", "example_custom"):
+            p = build(n, ctx)
+            self.assertTrue(p.opener(state("Your role: VILLAGER"), []))
+
+    def test_class_file_loads_and_gets_default_methods(self):
+        p = self._build(self._write("good.py", self.GOOD_CLASS))
+        s = state("Your role: SEER\nYour investigations: Player3 is wolf")
+        self.assertEqual(p.opener(s, []), "hello table")
+        self.assertEqual(target(p.decide(s, [])), 3)                   # inherited rules
+        self.assertEqual(p.vote_target(s, []), 3)
+
+    def test_create_function_with_cfg_and_ctx(self):
+        src = '''
+from werewolf_agent.engine_base import BasePolicy
+class P(BasePolicy):
+    def __init__(self, word): self.word = word
+    def opener(self, s, msgs): return self.word
+def create(ctx, word="hi"): return P(word)
+'''
+        p = self._build(self._write("fac.py", src), word="yo")
+        self.assertEqual(p.opener(state("Your role: VILLAGER"), []), "yo")
+
+    def test_module_level_functions_get_adapted(self):
+        src = '''
+from werewolf_agent import brain
+def decide(s, msgs): return brain.decide(s, msgs)
+def opener(s, msgs): return "plain functions"
+def final_word(s, msgs): return "I vote Player0"
+'''
+        p = self._build(self._write("funcs.py", src))
+        s = state("Your role: VILLAGER")
+        self.assertEqual(p.opener(s, []), "plain functions")
+        self.assertIsNotNone(p.vote_target(s, []))                    # optional methods supplied
+        p.commit(s, 2)
+
+    def _bad(self, src, needle):
+        from werewolf_agent.engine_base import PolicyContractError
+        with self.assertRaises(PolicyContractError) as cm:
+            self._build(self._write("bad.py", src))
+        self.assertIn(needle, str(cm.exception))
+
+    def test_missing_methods_rejected(self):
+        self._bad("class Policy:\n    def decide(self, s, msgs): return None\n", "missing method")
+
+    def test_wrong_signature_rejected(self):
+        self._bad("class Policy:\n    def decide(self, s): return None\n"
+                  "    def opener(self, s, msgs): return 'x'\n    def final_word(self, s, msgs): return 'x'\n", "(s, msgs)")
+
+    def test_decide_must_return_a_legal_input(self):
+        src = ("class Policy:\n    def decide(self, s, msgs): return {'input': {'action_id': '99'}}\n"
+               "    def opener(self, s, msgs): return 'x'\n    def final_word(self, s, msgs): return 'x'\n")
+        self._bad(src, "not one of legal_actions")
+
+    def test_speech_must_be_short_nonempty_string(self):
+        base = "class Policy:\n    def decide(self, s, msgs): return None\n    def final_word(self, s, msgs): return 'x'\n"
+        self._bad(base + "    def opener(self, s, msgs): return ''\n", "non-empty str")
+        self._bad(base + "    def opener(self, s, msgs): return 'w ' * 60\n", "at most 50")
+
+    def test_exception_and_nothing_defined_and_import_error(self):
+        self._bad("class Policy:\n    def decide(self, s, msgs): raise KeyError('x')\n"
+                  "    def opener(self, s, msgs): return 'x'\n    def final_word(self, s, msgs): return 'x'\n", "raised KeyError")
+        self._bad("x = 1\n", "defines no engine")
+        self._bad("import definitely_not_a_module\n", "failed to import")
+
+    def test_unknown_name_lists_available_engines(self):
+        from werewolf_agent.engine_base import build, Ctx
+        with self.assertRaises(ValueError) as cm:
+            build("no_such_engine", Ctx())
+        self.assertIn("rules", str(cm.exception))
 
 
 if __name__ == "__main__":

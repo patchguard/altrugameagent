@@ -3,7 +3,7 @@ import json
 import os
 import time
 from . import brain
-from .policy import HeuristicPolicy
+from .engine_base import BasePolicy as HeuristicPolicy
 
 
 class _Recorder:
