@@ -175,7 +175,9 @@ def synthetic_state(kind):
                      "input": {"session_id": "S", "action_id": str(n), "state_version": 5}})
     return {"session_id": "S", "state_version": 5, "phase": "moving", "observation": obs, "your_position": me,
             "players": [{"position": p, "name": f"n{p}", "agent_id": f"a{p}"} for p in range(n)],
-            "game_state": {"day": 2, "phase": kind, "alive": list(range(n)), "dead": [], "vote_history": [], "winner": None},
+            "game_state": {"day": 2, "phase": kind, "dead": [], "vote_history": [], "winner": None,
+                           # like the real platform: players are NAMES, not seat numbers
+                           "alive": [f"n{p} (Player{p}, Self-hosted)" for p in range(n)]},
             "legal_actions": {"actions": acts}, "messaging_seconds_left": None, "terminated_messaging": [],
             "eliminated": False, "is_terminal": False}
 
@@ -199,6 +201,7 @@ def smoke_test(p):
         elif d["input"] not in legal_inputs:
             problems.append(f"decide returned an input that is not one of legal_actions[..]['input'] on {kind}")
     s = synthetic_state("day_vote")
+    s["legal_actions"] = {"actions": []}              # discussion phase: speak first, nothing to click yet
     for name in ("opener", "final_word"):
         try:
             t = getattr(p, name)(s, msgs)

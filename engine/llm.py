@@ -45,10 +45,61 @@ def _claims_text(s, msgs):
     return "\n".join(f"Player{c} claims seer; results: {r or 'none stated'}" for c, r in claims.items())
 
 
+SUSPICION_WORDS = re.compile(
+    r"suspicio|\bsus\b|wolf|wolves|werewolf|red flag|hiding|blame|liar|lying|\blies\b|fake|guilty|stalling|"
+    r"deflect|shady|target|vote|eliminate|accus|trap|bluff", re.I)
+
+
+def _off_limits(s, msgs):
+    """Seats my speech must never cast suspicion on, with the reason: myself, my wolf allies, a protected seer."""
+    info = brain.parse_observation(s.get("observation"))
+    me, off = s.get("your_position"), {}
+    if me is not None:
+        off[me] = "yourself"
+    if info["role"] == "wolf":
+        for w in info["wolves"]:
+            off[w] = "your wolf ally (never accuse or doubt them)"
+    ps = brain.protected_seer(s, msgs)
+    if ps is not None:
+        off[ps] = "the only seer claimant, whom you trust"
+    return off
+
+
+def _identity(s, msgs):
+    info = brain.parse_observation(s.get("observation"))
+    me = s.get("your_position")
+    lines = [f"You are Player{me}. Your role: {(info['role'] or 'unknown').upper()}. "
+             f"When you write 'I' or 'me' that is Player{me}; never refer to yourself in the third person."]
+    if info["role"] == "wolf":
+        allies = ", ".join(f"Player{w}" for w in info["wolves"]) or "none"
+        lines.append(f"Your wolf allies: {allies}. You win together: never accuse, doubt or vote for them, "
+                     "and never reveal that you are a wolf or that anyone is your ally.")
+    forbidden = {p: why for p, why in _off_limits(s, msgs).items() if p != me}
+    if forbidden and info["role"] != "wolf":
+        lines.append("Do not call these players suspicious: " + "; ".join(f"Player{p} ({w})" for p, w in forbidden.items()) + ".")
+    return "\n".join(lines)
+
+
+def _speech_problem(text, off):
+    """Return a short description of what is wrong with a draft speech, or None if it is fine.
+
+    A sentence that mentions an off-limits seat together with a suspicion word is rejected. This is deliberately
+    conservative: for a wolf even 'Player2 is not a wolf' is better left unsaid.
+    """
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        seats = {int(x) for x in brain.SEAT.findall(sentence)}
+        hit = [p for p in seats if p in off]
+        if hit and SUSPICION_WORDS.search(sentence):
+            p = hit[0]
+            return f'the sentence "{sentence.strip()[:90]}" casts suspicion on Player{p}, who is {off[p]}'
+    return None
+
+
 def _context(s, msgs, scores):
     gs = s.get("game_state") or {}
     chat = "\n".join(f"[Player{m.get('sender')}] {(m.get('content') or '')[:200]}" for m in msgs[-40:])
-    return (f"=== Observation ===\n{s.get('observation', '')}\n\n"
+    return (f"=== Who you are ===\n{_identity(s, msgs)}\n\n"
+            f"=== Observation ===\n{s.get('observation', '')}\n\n"
             f"=== Structured state ===\nday={gs.get('day')} alive={gs.get('alive')} dead={json.dumps(gs.get('dead'))}\n"
             f"vote_history={json.dumps(gs.get('vote_history'))}\n\n"
             f"=== Seer claims detected in chat ===\n{_claims_text(s, msgs)}\n\n"
@@ -80,11 +131,19 @@ class LlmPolicy(BasePolicy):
     # ---- speech -------------------------------------------------
     def _speak(self, s, msgs, task, fallback):
         try:
+            off = _off_limits(s, msgs)
             user = (_context(s, msgs, brain.analyze(s, msgs)) + f"\n=== Task ===\n{task}\n"
                     "Reply with ONLY the message text: plain English, at most 40 words, no quotes, no markdown.")
-            text = self.llm.chat(SYSTEM, user, timeout=self.speech_timeout, max_tokens=150, think=False)
-            text = brain.clip(text.strip().strip('"').replace("\n", " "))
-            return text if text else fallback()
+            for attempt in (0, 1):                  # a draft that attacks myself / an ally gets one rewrite
+                text = self.llm.chat(SYSTEM, user, timeout=self.speech_timeout, max_tokens=150, think=False)
+                text = brain.clip(text.strip().strip('"').replace("\n", " "))
+                problem = _speech_problem(text, off) if text else "the reply was empty"
+                if not problem:
+                    return text
+                self.log(f"llm speech rejected ({problem}); " + ("rewriting" if attempt == 0 else "using template"))
+                user += (f'\n=== Your previous draft was rejected ===\n"{text}"\nProblem: {problem}.\n'
+                         "Write a new message that does not do this.")
+            return fallback()
         except Exception as e:
             self.log("llm speech failed, using template:", repr(e))
             return fallback()

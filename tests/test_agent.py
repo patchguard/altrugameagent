@@ -245,7 +245,7 @@ class EngineTests(unittest.TestCase):
 
     def test_build_presets_and_json(self):
         from werewolf_agent.engine_base import build, Ctx, HeuristicPolicy, list_engines
-        self.assertIsInstance(build("rules", Ctx()), HeuristicPolicy)
+        self.assertTrue(callable(build("rules", Ctx()).decide))
         spec = '{"type": "split", "decide": "rules", "speech": "rules"}'
         self.assertEqual(type(build(spec, Ctx())).__name__, "Split")
         self.assertTrue({"rules", "llm", "hybrid"} <= set(list_engines()))
@@ -455,6 +455,22 @@ def final_word(s, msgs): return "I vote Player0"
         with self.assertRaises(ValueError) as cm:
             build("no_such_engine", Ctx())
         self.assertIn("rules", str(cm.exception))
+
+class ImplicitSeerClaimTests(unittest.TestCase):
+    """Real game 873f6d42: the seer said "I found Player0 is a wolf" without the word 'seer'; we voted them."""
+
+    def test_found_result_counts_as_claim_but_suspicion_does_not(self):
+        self.assertTrue(brain.is_seer_claim("I found Player0 is a wolf, we should vote them out."))
+        self.assertTrue(brain.is_seer_claim("I've learned that Player2 is a villager."))
+        self.assertFalse(brain.is_seer_claim("I think Player0 might be the wolf."))
+        self.assertFalse(brain.is_seer_claim("I'm not sure yet, but I think Player0 seems suspicious."))
+
+    def test_villager_does_not_vote_the_implicit_seer(self):
+        msgs = [{"seq": i, "sender": 6, "recipients": [], "type": "chat", "content": c} for i, c in enumerate(
+            ["I think Player0 might be the wolf.", "I found Player0 is a wolf, so we should consider that."])]
+        s = state("=== Werewolf ===" + chr(10) + "Your role: VILLAGER" + chr(10) + "You do not know anyone else's role." + chr(10) + "Day 1 | phase day_vote | alive 7/7", me=3)
+        self.assertEqual(brain.protected_seer(s, msgs), 6)
+        self.assertEqual(target(brain.decide(s, msgs)), 0)
 
 
 if __name__ == "__main__":

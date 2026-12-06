@@ -117,7 +117,8 @@ def _discuss(call, sid, s, msgs, me, stage_by_day, day, done, policy, rec):
         info = brain.parse_observation(s.get("observation"))
         allies = [w for w in info["wolves"] if w != me and w in others]
         if info["role"] == "wolf" and allies and me == min(info["wolves"] + [me]):
-            t = brain.kill_target(s, msgs)
+            pick = getattr(policy, "kill_target", None)       # engines may supply their own night target
+            t = pick(s, msgs) if callable(pick) else brain.kill_target(s, msgs)
             if t is not None:
                 for a in allies:
                     _say(call, sid, f"Kill Player{t} tonight.", [a])

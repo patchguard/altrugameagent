@@ -75,12 +75,15 @@ def work(ctl, a, stop, policy=None):
     def renew():
         while not stop.is_set():
             time.sleep(10)
-            st, j = ctl.api(f"/tournament/agent/assignments/{sid}/lease/renew", "POST",
-                            {"execution_id": ctl.execution_id})
-            if j.get("error") == "lease_not_held":
-                state["g"] = ctl.grant(sid)
-            elif j.get("error") == "assignment_not_grantable":
-                stop.set()
+            try:
+                st, j = ctl.api(f"/tournament/agent/assignments/{sid}/lease/renew", "POST",
+                                {"execution_id": ctl.execution_id})
+                if j.get("error") == "lease_not_held":
+                    state["g"] = ctl.grant(sid)
+                elif j.get("error") == "assignment_not_grantable":
+                    stop.set()
+            except Exception as e:      # network blip (e.g. connection reset): try again next tick
+                print(f"[seat {sid}] lease renew failed, will retry: {e!r}")
     threading.Thread(target=renew, daemon=True).start()
 
     def call(name, args):
@@ -88,6 +91,9 @@ def work(ctl, a, stop, policy=None):
             gg = state["g"]
             try:
                 return McpClient(gg["gameapi_server_url"], gg["access_token"]).call_tool(name, args)
+            except OSError as e:        # URLError / connection reset / timeout
+                time.sleep(min(2 ** i, 8))
+                continue
             except McpError as e:
                 if e.status == 401:
                     state["g"] = ctl.grant(sid)

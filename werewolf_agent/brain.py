@@ -76,6 +76,10 @@ RESULT_AFTER_VERB = re.compile(
     r"\b(?:is|are|=|:|was)\s*(?:a\s+)?(werewolf|wolf|villager)s?\b", re.I)
 # Statements that imply the speaker is the seer even without saying so.
 CLAIM_VERB = re.compile(r"\bI\s+(?:investigated|checked|inspected|scanned)\b", re.I)
+# "I found Player0 is a wolf" / "I learned/discovered/know ...": a first-person *result*, i.e. an implicit seer claim
+FOUND_CLAIM = re.compile(
+    rf"\bI(?:'ve|\s+have)?\s+(?:found(?:\s+out)?|learned|discovered|confirmed|verified|know|got)\s+(?:that\s+)?"
+    rf"{_LIST}\s+(?:is|are)\s+(?:a\s+|both\s+)?(?:werewolf|wolf|villager)", re.I)
 SAW_CLAIM = re.compile(rf"\bI\s+saw\s+{_LIST}\s+(?:is|are)\b", re.I)
 
 
@@ -91,7 +95,7 @@ def extract_results(text):
 
 
 def is_seer_claim(text):
-    return bool(SEER_CLAIM.search(text) or CLAIM_VERB.search(text) or SAW_CLAIM.search(text))
+    return bool(SEER_CLAIM.search(text) or CLAIM_VERB.search(text) or SAW_CLAIM.search(text) or FOUND_CLAIM.search(text))
 
 
 def parse_claims(msgs, me):
